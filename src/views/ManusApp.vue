@@ -8,12 +8,18 @@
     
     <div class="chat-messages" ref="messagesContainer">
       <div v-for="(message, index) in messages" :key="index" 
-           :class="['message', message.type === 'user' ? 'user-message' : 'ai-message']">
+           :class="['message', message.type === 'user' ? 'user-message' : message.type === 'thinking' ? 'thinking-message' : 'ai-message', message.isError ? 'error-message' : '']">
         <div class="message-content">
           <div v-if="message.type === 'ai' && message.outputIndex" class="output-header">
             <span class="output-label">输出 {{ message.outputIndex }}</span>
           </div>
-          <div class="message-text" v-if="message.type === 'ai'" v-html="renderMarkdown(message.content)"></div>
+          <div v-if="message.type === 'thinking' && message.outputIndex" class="output-header">
+            <span class="output-label thinking-label">思考 {{ message.outputIndex }} →</span>
+          </div>
+          <div v-if="message.type === 'ai' && message.outputIndex > 0 && messages[index-1] && messages[index-1].type === 'thinking' && messages[index-1].outputIndex === message.outputIndex" class="thinking-connector">
+             <span class="connector-arrow">↓</span>
+           </div>
+          <div class="message-text" v-if="message.type === 'ai' || message.type === 'thinking'" v-html="renderMarkdown(message.content)"></div>
           <div class="message-text" v-else>{{ message.content }}</div>
           <div class="message-time">{{ message.time }}</div>
         </div>
@@ -38,7 +44,19 @@
         size="large"
       >
         <template #append>
-          <el-button @click="sendMessage" :disabled="isLoading || !inputMessage.trim()">
+          <el-button 
+            v-if="isLoading" 
+            @click="stopChat" 
+            type="danger"
+            :icon="VideoPause"
+          >
+            停止
+          </el-button>
+          <el-button 
+            v-else 
+            @click="sendMessage" 
+            :disabled="!inputMessage.trim()"
+          >
             发送
           </el-button>
         </template>
@@ -48,7 +66,7 @@
 </template>
 
 <script>
-import { ArrowLeft } from '@element-plus/icons-vue'
+import { ArrowLeft, VideoPause } from '@element-plus/icons-vue'
 
 export default {
   name: 'ManusApp',
@@ -60,7 +78,11 @@ export default {
       messages: [],
       inputMessage: '',
       isLoading: false,
-      ArrowLeft
+      ArrowLeft,
+      VideoPause,
+      abortController: null,
+      currentSessionId: null,
+      currentThinkingIndex: 0 // 添加当前思考索引到data中
     }
   },
   mounted() {
@@ -96,8 +118,14 @@ export default {
       this.isLoading = true
       this.scrollToBottom()
       
-      this.isLoading = false
+      // 创建新的 AbortController 用于中断请求
+      this.abortController = new AbortController()
+      
+      // 生成会话ID
+      this.currentSessionId = Date.now().toString()
+      
       let outputIndex = 1
+      let currentThinkingIndex = 0 // 跟踪当前思考消息的索引
       
       try {
         const response = await fetch(
@@ -107,7 +135,8 @@ export default {
             headers: {
               'Accept': 'text/event-stream',
               'Cache-Control': 'no-cache'
-            }
+            },
+            signal: this.abortController.signal
           }
         )
         
@@ -125,7 +154,6 @@ export default {
           
           const chunk = decoder.decode(value, { stream: true })
           buffer += chunk
-          console.log('收到数据块:', chunk)
           
           // 按双换行符分割完整的SSE消息
           const messages = buffer.split('\n\n')
@@ -153,12 +181,66 @@ export default {
               
               // 如果有完整的消息数据，创建AI消息
               if (messageData) {
-                console.log('处理消息数据:', JSON.stringify(messageData))
+                
+                // 尝试解析 BaseResponse 格式
+                let content = messageData
+                let isError = false
+                let messageType = 'ai' // 默认AI回复类型
+                let isThinking = false // 是否是思考过程
+                
+                try {
+                  const response = JSON.parse(messageData)
+                  
+                  // 检查是否是 BaseResponse 格式
+                  if (response && typeof response === 'object' && 'code' in response) {
+                    if (response.code === 0) {
+                      // 成功响应，使用 data 字段的内容
+                      content = response.data || response.message || '操作成功'
+                      
+                      // 根据type字段判断是AI回复还是思考过程
+                      if (response.type === 1) {
+                        messageType = 'thinking'
+                        isThinking = true
+                      }
+                    } else {
+                      // 错误响应，显示错误信息
+                      content = `❌ 错误 (${response.code}): ${response.message || '未知错误'}`
+                      isError = true
+                    }
+                  } else {
+                    // 不是标准的 BaseResponse 格式，直接使用原始数据
+                    content = messageData
+                  }
+                } catch (e) {
+                  // JSON 解析失败，直接使用原始数据
+                  content = messageData
+                }
+                
+                let messageOutputIndex = 0
+                
+                // 根据消息类型设置输出索引
+                if (messageType === 'thinking') {
+                  // 思考消息使用当前的outputIndex，但不递增
+                  messageOutputIndex = outputIndex
+                  currentThinkingIndex = outputIndex
+                } else if (messageType === 'ai') {
+                  // AI输出消息，如果前面有思考消息，使用相同的索引
+                  if (currentThinkingIndex > 0) {
+                    messageOutputIndex = currentThinkingIndex
+                    currentThinkingIndex = 0 // 重置思考索引
+                  } else {
+                    messageOutputIndex = outputIndex
+                  }
+                  outputIndex++ // 只有AI输出消息才递增主索引
+                }
+                
                 const aiMessage = {
-                  type: 'ai',
-                  content: messageData,
+                  type: messageType,
+                  content: content,
                   time: this.getCurrentTime(),
-                  outputIndex: outputIndex++
+                  outputIndex: messageOutputIndex,
+                  isError: isError,
+                  isThinking: isThinking
                 }
                 this.messages.push(aiMessage)
                 this.$forceUpdate()
@@ -184,11 +266,66 @@ export default {
           }
           
           if (messageData) {
+            
+            // 尝试解析 BaseResponse 格式
+            let content = messageData
+            let isError = false
+            let messageType = 'ai' // 默认AI回复类型
+            let isThinking = false // 是否是思考过程
+            
+            try {
+              const response = JSON.parse(messageData)
+              
+              // 检查是否是 BaseResponse 格式
+              if (response && typeof response === 'object' && 'code' in response) {
+                if (response.code === 0) {
+                  // 成功响应，使用 data 字段的内容
+                  content = response.data || response.message || '操作成功'
+                  
+                  // 根据type字段判断是AI回复还是思考过程
+                  if (response.type === 1) {
+                    messageType = 'thinking'
+                    isThinking = true
+                  }
+                } else {
+                  // 错误响应，显示错误信息
+                  content = `❌ 错误 (${response.code}): ${response.message || '未知错误'}`
+                  isError = true
+                }
+              } else {
+                // 不是标准的 BaseResponse 格式，直接使用原始数据
+                content = messageData
+              }
+            } catch (e) {
+              // JSON 解析失败，直接使用原始数据
+              content = messageData
+            }
+            
+            let messageOutputIndex = 0
+            
+            // 根据消息类型设置输出索引
+            if (messageType === 'thinking') {
+              // 思考消息使用当前的outputIndex，但不递增
+              messageOutputIndex = outputIndex
+              currentThinkingIndex = outputIndex
+            } else if (messageType === 'ai') {
+              // AI输出消息，如果前面有思考消息，使用相同的索引
+              if (currentThinkingIndex > 0) {
+                messageOutputIndex = currentThinkingIndex
+                currentThinkingIndex = 0 // 重置思考索引
+              } else {
+                messageOutputIndex = outputIndex
+              }
+              outputIndex++ // 只有AI输出消息才递增主索引
+            }
+            
             const aiMessage = {
-              type: 'ai',
-              content: messageData,
+              type: messageType,
+              content: content,
               time: this.getCurrentTime(),
-              outputIndex: outputIndex++
+              outputIndex: messageOutputIndex,
+              isError: isError,
+              isThinking: isThinking
             }
             this.messages.push(aiMessage)
             this.$forceUpdate()
@@ -197,17 +334,56 @@ export default {
         }
       } catch (error) {
         console.error('发送消息失败:', error)
-        const errorMessage = {
-          type: 'ai',
-          content: '抱歉，发生了错误，请稍后重试。',
-          time: this.getCurrentTime(),
-          outputIndex: 1
+        // 如果是用户主动中断，不显示错误消息
+        if (error.name !== 'AbortError') {
+          const errorMessage = {
+            type: 'ai',
+            content: '抱歉，发生了错误，请稍后重试。',
+            time: this.getCurrentTime(),
+            outputIndex: 1
+          }
+          this.messages.push(errorMessage)
+          this.$forceUpdate()
         }
-        this.messages.push(errorMessage)
-        this.$forceUpdate()
+      } finally {
+        this.isLoading = false
+        this.abortController = null
       }
       
       this.scrollToBottom()
+    },
+    
+    async stopChat() {
+      if (!this.isLoading || !this.currentSessionId) return
+      
+      try {
+        // 1. 中断当前的 fetch 请求
+        if (this.abortController) {
+          this.abortController.abort()
+        }
+        
+        // 2. 调用后端停止接口
+        const response = await fetch(
+          `http://localhost:8123/api/ai/manus/chat/stop?sessionId=${this.currentSessionId}`,
+          {
+            method: 'GET',
+            headers: {
+              'Accept': 'application/json'
+            }
+          }
+        )
+        
+        if (response.ok) {
+          const result = await response.json()
+        }
+        
+      } catch (error) {
+        console.error('停止AI输出失败:', error)
+      } finally {
+        this.isLoading = false
+        this.abortController = null
+        this.currentSessionId = null
+      }
     },
     
     scrollToBottom() {
@@ -225,8 +401,6 @@ export default {
     
     renderMarkdown(text) {
       if (!text) return ''
-      
-      console.log('原始文本:', JSON.stringify(text))
       
       let html = text
         // 首先处理各种换行符格式
@@ -263,8 +437,8 @@ export default {
         .replace(/^- (.*$)/gm, '<li class="md-li">$1</li>')
         .replace(/^  - (.*$)/gm, '<li class="md-li-sub">$1</li>')
         
-        // 处理数字列表
-        .replace(/^\d+\. (.*$)/gm, '<li class="md-ol-li">$1</li>')
+        // 处理数字列表 - 保持原始序号
+        .replace(/^(\d+\. .*$)/gm, '<div class="md-ol-li">$1</div>')
         
         // 处理段落分隔（双换行）
         .replace(/\n\n/g, '</p><p class="md-p">')
@@ -280,9 +454,7 @@ export default {
       // 包装列表项
       html = html.replace(/((<li class="md-li">.*?<\/li>\s*)+)/g, '<ul class="md-ul">$1</ul>')
       html = html.replace(/((<li class="md-li-sub">.*?<\/li>\s*)+)/g, '<ul class="md-ul-sub">$1</ul>')
-      html = html.replace(/((<li class="md-ol-li">.*?<\/li>\s*)+)/g, '<ol class="md-ol">$1</ol>')
-      
-      console.log('处理后的HTML:', html)
+      // 数字列表不需要包装，因为已经是独立的div
       
       return html
     }
@@ -343,6 +515,9 @@ export default {
   padding: 15px 20px;
   border-radius: 20px;
   position: relative;
+  overflow-wrap: break-word;
+  word-break: break-word;
+  overflow: auto;
 }
 
 .user-message .message-content {
@@ -358,10 +533,39 @@ export default {
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.1);
 }
 
+/* 当有思考消息后的输出消息样式 */
+.message:has(+ .message .thinking-message) .ai-message .message-content {
+  border-top-left-radius: 0;
+}
+
+.thinking-message .message-content {
+  background: linear-gradient(135deg, #f8f9fa, #e9ecef);
+  color: #495057;
+  border-bottom-left-radius: 5px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.1);
+  border-left: 4px solid #ffc107;
+  margin-bottom: 5px; /* 减少与输出消息之间的间距 */
+}
+
+.error-message .message-content {
+  background: #fee;
+  border-left: 4px solid #e74c3c;
+  color: #c0392b;
+}
+
+.error-message .output-label {
+  background-color: #ffeaea;
+  color: #e74c3c;
+  border-color: #f5b7b1;
+}
+
 .message-text {
   line-height: 1.6;
   word-wrap: break-word;
+  word-break: break-word;
   white-space: pre-wrap;
+  overflow-wrap: break-word;
+  max-width: 100%;
 }
 
 .message-time {
@@ -414,6 +618,7 @@ export default {
   font-size: 0.9rem;
   overflow-x: auto;
   white-space: pre;
+  max-width: 100%;
 }
 
 .json-raw {
@@ -427,28 +632,38 @@ export default {
 
 /* Markdown 样式 */
 .message-text .md-h1 {
-  font-size: 1.8rem;
+  font-size: 1.6rem;
   font-weight: bold;
   margin: 16px 0 12px 0;
   color: #2c3e50;
   border-bottom: 2px solid #3498db;
-  padding-bottom: 8px;
+  padding: 8px 0;
+  text-align: left;
+  border-left: 4px solid #3498db;
+  padding-left: 12px;
 }
 
 .message-text .md-h2 {
-  font-size: 1.5rem;
+  font-size: 1.4rem;
   font-weight: bold;
   margin: 14px 0 10px 0;
   color: #34495e;
   border-bottom: 1px solid #bdc3c7;
-  padding-bottom: 6px;
+  padding: 6px 0;
+  text-align: left;
+  border-left: 3px solid #6c757d;
+  padding-left: 10px;
 }
 
 .message-text .md-h3 {
-  font-size: 1.3rem;
+  font-size: 1.2rem;
   font-weight: bold;
   margin: 12px 0 8px 0;
   color: #2c3e50;
+  padding: 4px 0;
+  text-align: left;
+  border-left: 2px solid #95a5a6;
+  padding-left: 8px;
 }
 
 .message-text .md-bold {
@@ -483,14 +698,15 @@ export default {
 
 .message-text .md-ol {
   margin: 12px 0;
-  padding-left: 20px;
+  padding-left: 0;
   counter-reset: item;
 }
 
 .message-text .md-li {
-  margin: 6px 0;
+  margin: 8px 0;
   padding-left: 20px;
   position: relative;
+  line-height: 1.6;
 }
 
 .message-text .md-li::before {
@@ -499,13 +715,17 @@ export default {
   font-weight: bold;
   position: absolute;
   left: 0;
+  top: 0;
+  font-size: 1.2em;
+  line-height: 1.6;
 }
 
 .message-text .md-li-sub {
-  margin: 4px 0;
+  margin: 6px 0;
   padding-left: 20px;
   position: relative;
   font-size: 0.95rem;
+  line-height: 1.5;
 }
 
 .message-text .md-li-sub::before {
@@ -513,22 +733,22 @@ export default {
   color: #7f8c8d;
   position: absolute;
   left: 0;
+  top: 0;
+  line-height: 1.5;
 }
 
 .message-text .md-ol-li {
-  margin: 6px 0;
-  counter-increment: item;
-}
-
-.message-text .md-ol-li::before {
-  content: counter(item) ". ";
-  color: #3498db;
-  font-weight: bold;
+  margin: 8px 0;
+  line-height: 1.6;
+  padding-left: 0;
+  text-align: left;
 }
 
 .message-text .md-p {
-  margin: 8px 0;
-  line-height: 1.6;
+  margin: 10px 0;
+  line-height: 1.7;
+  text-align: left;
+  padding: 0;
 }
 
 /* 用户消息中的Markdown样式调整 */
@@ -585,5 +805,39 @@ export default {
   padding: 2px 8px;
   border-radius: 12px;
   border: 1px solid #e0e0e0;
+}
+
+.thinking-label {
+  color: #856404;
+  background-color: #fff3cd;
+  border-color: #ffeaa7;
+}
+
+/* 思考到输出的连接符 */
+.thinking-connector {
+  text-align: center;
+  margin: -5px 0 5px 0;
+  height: 20px;
+  position: relative;
+}
+
+.connector-arrow {
+  color: #ffc107;
+  font-size: 1.2rem;
+  font-weight: bold;
+  display: inline-block;
+  animation: bounce 1s infinite;
+}
+
+@keyframes bounce {
+  0%, 20%, 50%, 80%, 100% {
+    transform: translateY(0);
+  }
+  40% {
+    transform: translateY(-3px);
+  }
+  60% {
+    transform: translateY(-2px);
+  }
 }
 </style>
